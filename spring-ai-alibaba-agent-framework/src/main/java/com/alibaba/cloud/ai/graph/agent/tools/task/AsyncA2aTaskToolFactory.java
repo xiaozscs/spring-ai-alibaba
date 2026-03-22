@@ -34,13 +34,16 @@ import java.util.regex.Pattern;
  * {@code ReactAgent}, call {@link #createPairs} with the agent map and descriptions.
  *
  * <p>
- * Domain name validation: only lowercase letters and underscores ({@code [a-z_]+}).
+ * Domain name validation: must start with a lowercase letter, followed by zero or more
+ * lowercase letters or underscores ({@code [a-z][a-z_]*}). Digits are excluded to ensure
+ * clean, unambiguous tool names (e.g., avoiding {@code start_v2_task} ambiguity).
+ * Leading underscores are excluded to prevent degenerate names like {@code _invalid}.
  *
  * @author Spring AI Alibaba
  */
 public class AsyncA2aTaskToolFactory {
 
-	private static final Pattern VALID_DOMAIN = Pattern.compile("[a-z_]+");
+	private static final Pattern VALID_DOMAIN = Pattern.compile("[a-z][a-z_]*");
 
 	private final AsyncTaskRegistry registry;
 
@@ -60,12 +63,13 @@ public class AsyncA2aTaskToolFactory {
 	 * <li>{@code "get_{domainName}_result"} – {@link GetTaskResultTool}</li>
 	 * </ul>
 	 * @param domainName e.g. {@code "campaign"}, {@code "audience"}, {@code "creative"},
-	 * {@code "inventory"}. Must be non-null and match {@code [a-z_]+}.
+	 * {@code "inventory"}. Must be non-null and match {@code [a-z][a-z_]*} (starts with
+	 * a lowercase letter; digits and leading underscores are not permitted).
 	 * @param description human-readable description of what this domain agent does
 	 * @param remoteAgent the A2A remote agent to delegate to
 	 * @return list with exactly 2 elements: {@code [startTool, resultTool]}
-	 * @throws IllegalArgumentException if {@code domainName} is null, empty, or contains
-	 * characters outside {@code [a-z_]}
+	 * @throws IllegalArgumentException if {@code domainName} is null, empty, or does not
+	 * match {@code [a-z][a-z_]*}
 	 * @throws NullPointerException if {@code remoteAgent} is {@code null}
 	 */
 	public List<ToolCallback> createPair(final String domainName, final String description,
@@ -77,7 +81,7 @@ public class AsyncA2aTaskToolFactory {
 		final String startDescription = "Start " + description + " task asynchronously. Returns a task_id.";
 
 		final String resultName = "get_" + domainName + "_result";
-		final String resultDescription = "Get the result of a " + description + " task by task_id. Blocks until complete.";
+		final String resultDescription = "Retrieve the " + description + " task result by task_id. Blocks until complete.";
 
 		final AsyncA2aTaskTool startTool = new AsyncA2aTaskTool(startName, startDescription, remoteAgent, registry);
 		final GetTaskResultTool resultTool = new GetTaskResultTool(resultName, resultDescription, registry);
@@ -93,7 +97,8 @@ public class AsyncA2aTaskToolFactory {
 	 * @return list with {@code 2 * agents.size()} elements, alternating start/result
 	 * pairs in iteration order of {@code agents}
 	 * @throws IllegalArgumentException if any domain name is invalid
-	 * @throws NullPointerException if {@code agents} is {@code null}
+	 * @throws NullPointerException if {@code agents} is {@code null}, or if any value in
+	 * the {@code agents} map is {@code null}
 	 */
 	public List<ToolCallback> createPairs(final Map<String, A2aRemoteAgent> agents,
 			final Map<String, String> descriptions) {
@@ -121,8 +126,8 @@ public class AsyncA2aTaskToolFactory {
 		}
 		if (!VALID_DOMAIN.matcher(domainName).matches()) {
 			throw new IllegalArgumentException(
-					"domainName must contain only lowercase letters and underscores ([a-z_]+), but was: '"
-							+ domainName + "'");
+					"domainName must start with a lowercase letter and contain only lowercase letters and underscores"
+							+ " ([a-z][a-z_]*), but was: '" + domainName + "'");
 		}
 	}
 

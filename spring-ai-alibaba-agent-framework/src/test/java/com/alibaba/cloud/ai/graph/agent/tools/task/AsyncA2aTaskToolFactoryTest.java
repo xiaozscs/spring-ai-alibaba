@@ -105,7 +105,7 @@ class AsyncA2aTaskToolFactoryTest {
 
 		ToolCallback resultTool = pair.get(1);
 		assertThat(resultTool.getToolDefinition().description())
-			.isEqualTo("Get the result of a audience segmentation task by task_id. Blocks until complete.");
+			.isEqualTo("Retrieve the audience segmentation task result by task_id. Blocks until complete.");
 	}
 
 	@Test
@@ -168,6 +168,22 @@ class AsyncA2aTaskToolFactoryTest {
 		AsyncA2aTaskToolFactory factory = new AsyncA2aTaskToolFactory(registry);
 
 		assertThatThrownBy(() -> factory.createPair("my-domain", "some description", remoteAgent))
+			.isInstanceOf(IllegalArgumentException.class);
+	}
+
+	@Test
+	void createPair_rejectsLeadingUnderscore() {
+		AsyncA2aTaskToolFactory factory = new AsyncA2aTaskToolFactory(registry);
+
+		assertThatThrownBy(() -> factory.createPair("_invalid", "some description", remoteAgent))
+			.isInstanceOf(IllegalArgumentException.class);
+	}
+
+	@Test
+	void createPair_rejectsSoloUnderscore() {
+		AsyncA2aTaskToolFactory factory = new AsyncA2aTaskToolFactory(registry);
+
+		assertThatThrownBy(() -> factory.createPair("_", "some description", remoteAgent))
 			.isInstanceOf(IllegalArgumentException.class);
 	}
 
