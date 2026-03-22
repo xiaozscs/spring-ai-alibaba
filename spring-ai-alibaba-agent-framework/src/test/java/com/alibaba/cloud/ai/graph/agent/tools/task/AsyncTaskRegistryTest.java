@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -40,6 +41,10 @@ class AsyncTaskRegistryTest {
 		registry = new AsyncTaskRegistry();
 	}
 
+	// -----------------------------------------------------------------------
+	// register / get
+	// -----------------------------------------------------------------------
+
 	@Test
 	void registerAndGetReturnsEntry() {
 		Flux<String> flux = Flux.just("chunk1", "chunk2");
@@ -59,6 +64,43 @@ class AsyncTaskRegistryTest {
 	}
 
 	@Test
+	void registerDuplicateTaskIdThrowsIllegalStateException() {
+		Flux<String> flux = Flux.just("x");
+		CompletableFuture<String> future = new CompletableFuture<>();
+
+		registry.register("dup", flux, future);
+
+		assertThatThrownBy(() -> registry.register("dup", Flux.just("y"), new CompletableFuture<>()))
+			.isInstanceOf(IllegalStateException.class)
+			.hasMessageContaining("dup");
+	}
+
+	@Test
+	void registerNullTaskIdThrowsNullPointerException() {
+		assertThatThrownBy(() -> registry.register(null, Flux.just("x"), new CompletableFuture<>()))
+			.isInstanceOf(NullPointerException.class)
+			.hasMessageContaining("taskId");
+	}
+
+	@Test
+	void registerNullFluxThrowsNullPointerException() {
+		assertThatThrownBy(() -> registry.register("t", null, new CompletableFuture<>()))
+			.isInstanceOf(NullPointerException.class)
+			.hasMessageContaining("chunkFlux");
+	}
+
+	@Test
+	void registerNullFutureThrowsNullPointerException() {
+		assertThatThrownBy(() -> registry.register("t", Flux.just("x"), null))
+			.isInstanceOf(NullPointerException.class)
+			.hasMessageContaining("resultFuture");
+	}
+
+	// -----------------------------------------------------------------------
+	// chunk flux replay
+	// -----------------------------------------------------------------------
+
+	@Test
 	void chunkFluxIsReplayedForLateSubscribers() {
 		Flux<String> source = Flux.just("a", "b", "c");
 		CompletableFuture<String> future = new CompletableFuture<>();
@@ -75,6 +117,26 @@ class AsyncTaskRegistryTest {
 		List<String> second = entry.chunkFlux().collectList().block(Duration.ofSeconds(3));
 		assertThat(second).containsExactly("a", "b", "c");
 	}
+
+	@Test
+	void chunkFluxFromMultipleItemsCollectedCorrectly() {
+		List<String> chunks = new ArrayList<>();
+		for (int i = 0; i < 10; i++) {
+			chunks.add("chunk-" + i);
+		}
+		Flux<String> flux = Flux.fromIterable(chunks);
+		CompletableFuture<String> future = CompletableFuture.completedFuture("aggregated");
+
+		registry.register("task-multi", flux, future);
+
+		AsyncTaskRegistry.TaskEntry entry = registry.get("task-multi").orElseThrow();
+		List<String> collected = entry.chunkFlux().collectList().block(Duration.ofSeconds(3));
+		assertThat(collected).isEqualTo(chunks);
+	}
+
+	// -----------------------------------------------------------------------
+	// awaitResult (blocking)
+	// -----------------------------------------------------------------------
 
 	@Test
 	void awaitResultReturnsResultWhenFutureCompletes() {
@@ -120,6 +182,30 @@ class AsyncTaskRegistryTest {
 			.hasMessageContaining("unknown-task");
 	}
 
+	// -----------------------------------------------------------------------
+	// awaitResultAsync (non-blocking Mono)
+	// -----------------------------------------------------------------------
+
+	@Test
+	void awaitResultAsyncCompletesWithResultWhenFutureCompletes() {
+		CompletableFuture<String> future = CompletableFuture.completedFuture("async-result");
+		registry.register("task-async-ok", Flux.just("x"), future);
+
+		String result = registry.awaitResultAsync("task-async-ok").block(Duration.ofSeconds(3));
+		assertThat(result).isEqualTo("async-result");
+	}
+
+	@Test
+	void awaitResultAsyncErrorsWithIllegalArgumentExceptionForUnknownTaskId() {
+		assertThatThrownBy(() -> registry.awaitResultAsync("no-such-task").block(Duration.ofSeconds(1)))
+			.isInstanceOf(IllegalArgumentException.class)
+			.hasMessageContaining("no-such-task");
+	}
+
+	// -----------------------------------------------------------------------
+	// remove
+	// -----------------------------------------------------------------------
+
 	@Test
 	void removeDeletesEntry() {
 		Flux<String> flux = Flux.just("chunk");
@@ -133,8 +219,18 @@ class AsyncTaskRegistryTest {
 	}
 
 	@Test
+	void removeNonExistentEntryDoesNotThrow() {
+		// Should silently succeed - verified by no exception being thrown
+		registry.remove("does-not-exist");
+		// no assertion needed - if it throws, the test fails
+	}
+
+	// -----------------------------------------------------------------------
+	// TTL eviction
+	// -----------------------------------------------------------------------
+
+	@Test
 	void ttlEvictsOldEntries() throws InterruptedException {
-		// Use a very short TTL and a very short eviction interval
 		AsyncTaskRegistry shortTtlRegistry = new AsyncTaskRegistry(Duration.ofMillis(100));
 
 		Flux<String> flux = Flux.just("chunk");
@@ -143,17 +239,60 @@ class AsyncTaskRegistryTest {
 
 		assertThat(shortTtlRegistry.get("task-ttl")).isPresent();
 
-		// Wait long enough for the eviction to run (TTL=100ms, scheduler runs every second by default,
-		// but we test after registeredAt check)
 		Thread.sleep(200);
-
-		// Force eviction by creating a registry that uses a very short schedule
-		// Since the scheduler runs every minute by default, we test the eviction logic via a test-friendly constructor
-		// Manually trigger eviction via reflection or package-visible method
 		shortTtlRegistry.evictExpired();
 
 		assertThat(shortTtlRegistry.get("task-ttl")).isEmpty();
 	}
+
+	@Test
+	void ttlEvictionCancelsPendingFuture() throws InterruptedException {
+		AsyncTaskRegistry shortTtlRegistry = new AsyncTaskRegistry(Duration.ofMillis(100));
+
+		CompletableFuture<String> future = new CompletableFuture<>();
+		shortTtlRegistry.register("task-cancel", Flux.just("x"), future);
+
+		Thread.sleep(200);
+		shortTtlRegistry.evictExpired();
+
+		assertThat(future.isCompletedExceptionally()).isTrue();
+		// CompletableFuture.get() rethrows CancellationException directly (not wrapped
+		// in ExecutionException) when the internal cause is a CancellationException.
+		assertThatThrownBy(future::get)
+			.isInstanceOf(CancellationException.class)
+			.hasMessageContaining("task-cancel");
+	}
+
+	@Test
+	void ttlEvictionDoesNotCancelAlreadyCompletedFuture() throws Exception {
+		AsyncTaskRegistry shortTtlRegistry = new AsyncTaskRegistry(Duration.ofMillis(100));
+
+		CompletableFuture<String> future = new CompletableFuture<>();
+		future.complete("done");
+		shortTtlRegistry.register("task-done", Flux.just("x"), future);
+
+		Thread.sleep(200);
+		shortTtlRegistry.evictExpired();
+
+		// future should still hold "done", not be replaced by CancellationException
+		assertThat(future.get()).isEqualTo("done");
+	}
+
+	// -----------------------------------------------------------------------
+	// close / AutoCloseable
+	// -----------------------------------------------------------------------
+
+	@Test
+	void closeShutsDownSchedulerWithoutThrowing() {
+		AsyncTaskRegistry closeable = new AsyncTaskRegistry();
+		closeable.close();
+		// Second close should also not throw
+		closeable.close();
+	}
+
+	// -----------------------------------------------------------------------
+	// misc
+	// -----------------------------------------------------------------------
 
 	@Test
 	void customTtlConstructorIsUsable() {
@@ -176,22 +315,6 @@ class AsyncTaskRegistryTest {
 
 		assertThat(registry.awaitResult("a", Duration.ofSeconds(2))).isEqualTo("result-a");
 		assertThat(registry.awaitResult("b", Duration.ofSeconds(2))).isEqualTo("result-b");
-	}
-
-	@Test
-	void chunkFluxFromMultipleItemsCollectedCorrectly() {
-		List<String> chunks = new ArrayList<>();
-		for (int i = 0; i < 10; i++) {
-			chunks.add("chunk-" + i);
-		}
-		Flux<String> flux = Flux.fromIterable(chunks);
-		CompletableFuture<String> future = CompletableFuture.completedFuture("aggregated");
-
-		registry.register("task-multi", flux, future);
-
-		AsyncTaskRegistry.TaskEntry entry = registry.get("task-multi").orElseThrow();
-		List<String> collected = entry.chunkFlux().collectList().block(Duration.ofSeconds(3));
-		assertThat(collected).isEqualTo(chunks);
 	}
 
 }

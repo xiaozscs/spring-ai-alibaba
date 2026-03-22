@@ -17,7 +17,9 @@ package com.alibaba.cloud.ai.graph.agent.tools.task;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -29,6 +31,7 @@ import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * Central registry for in-flight async A2A agent tasks.
@@ -41,10 +44,16 @@ import reactor.core.publisher.Flux;
  * <p>
  * Entries are automatically evicted after the configured TTL (default 30 minutes). A
  * background {@link ScheduledExecutorService} checks for expired entries every minute.
+ * When an entry is evicted, its pending {@link CompletableFuture} is completed
+ * exceptionally with a {@link CancellationException}.
+ *
+ * <p>
+ * This class implements {@link AutoCloseable}; call {@link #close()} to shut down the
+ * internal eviction scheduler when the registry is no longer needed.
  *
  * @author Spring AI Alibaba
  */
-public class AsyncTaskRegistry {
+public class AsyncTaskRegistry implements AutoCloseable {
 
 	private static final Logger log = LoggerFactory.getLogger(AsyncTaskRegistry.class);
 
@@ -81,7 +90,7 @@ public class AsyncTaskRegistry {
 	 * @param ttl the time-to-live for task entries; must be positive
 	 */
 	public AsyncTaskRegistry(final Duration ttl) {
-		this.ttl = ttl;
+		this.ttl = Objects.requireNonNull(ttl, "ttl must not be null");
 		this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
 			final Thread thread = new Thread(r);
 			thread.setDaemon(true);
@@ -95,26 +104,45 @@ public class AsyncTaskRegistry {
 	 * Registers a new task in the registry.
 	 *
 	 * <p>
-	 * The provided {@code chunkFlux} is converted to a replay-and-autoConnect flux so
-	 * that all chunks are cached and late subscribers receive the full history.
-	 * @param taskId unique identifier for the task
-	 * @param chunkFlux source flux of streaming text chunks
-	 * @param resultFuture future that will be completed with the final aggregated result
+	 * The provided {@code chunkFlux} is converted to a replay flux with
+	 * {@code autoConnect(0)}, which subscribes to the source immediately upon
+	 * registration. This ensures that chunks emitted by a hot upstream before any
+	 * downstream subscriber arrives are buffered and not lost.
+	 *
+	 * @param taskId unique identifier for the task; must not be {@code null}
+	 * @param chunkFlux source flux of streaming text chunks; must not be {@code null}
+	 * @param resultFuture future that will be completed with the final aggregated result;
+	 * must not be {@code null}
+	 * @throws NullPointerException if any argument is {@code null}
+	 * @throws IllegalStateException if a task with the same {@code taskId} is already
+	 * registered
 	 */
 	public void register(final String taskId, final Flux<String> chunkFlux,
 			final CompletableFuture<String> resultFuture) {
-		final Flux<String> replayedFlux = chunkFlux.replay().autoConnect();
+		Objects.requireNonNull(taskId, "taskId must not be null");
+		Objects.requireNonNull(chunkFlux, "chunkFlux must not be null");
+		Objects.requireNonNull(resultFuture, "resultFuture must not be null");
+
+		// autoConnect(0): subscribe to upstream immediately so hot-source chunks
+		// emitted before any subscriber are buffered from the moment of registration.
+		final Flux<String> replayedFlux = chunkFlux.replay().autoConnect(0);
 		final TaskEntry entry = new TaskEntry(replayedFlux, resultFuture);
-		store.put(taskId, new TimedEntry(entry, Instant.now()));
+		final TimedEntry timedEntry = new TimedEntry(entry, Instant.now());
+
+		if (store.putIfAbsent(taskId, timedEntry) != null) {
+			throw new IllegalStateException("Task already registered: " + taskId);
+		}
 		log.debug("Registered async task: {}", taskId);
 	}
 
 	/**
 	 * Returns the {@link TaskEntry} for the given task ID, or empty if not found.
-	 * @param taskId the task identifier
+	 * @param taskId the task identifier; must not be {@code null}
 	 * @return an {@link Optional} containing the entry, or empty if unknown
+	 * @throws NullPointerException if {@code taskId} is {@code null}
 	 */
 	public Optional<TaskEntry> get(final String taskId) {
+		Objects.requireNonNull(taskId, "taskId must not be null");
 		final TimedEntry timed = store.get(taskId);
 		if (timed == null) {
 			return Optional.empty();
@@ -123,7 +151,13 @@ public class AsyncTaskRegistry {
 	}
 
 	/**
-	 * Blocks until the task result is available or the timeout elapses.
+	 * Blocks the calling thread until the task result is available or the timeout
+	 * elapses.
+	 *
+	 * <p>
+	 * <strong>Warning: this method blocks the calling thread.</strong> Prefer
+	 * {@link #awaitResultAsync(String)} when working in a reactive context.
+	 *
 	 * @param taskId the task identifier
 	 * @param timeout maximum time to wait
 	 * @return the result string, or {@code "Error: <message>"} if the future completed
@@ -156,24 +190,62 @@ public class AsyncTaskRegistry {
 	}
 
 	/**
-	 * Removes the entry for the given task ID from the registry.
-	 * @param taskId the task identifier to remove
+	 * Returns a {@link Mono} that completes with the task result without blocking the
+	 * calling thread.
+	 *
+	 * @param taskId the task identifier
+	 * @return a {@link Mono} emitting the result string, or erroring with
+	 * {@link IllegalArgumentException} if {@code taskId} is unknown
 	 */
-	public void remove(final String taskId) {
-		store.remove(taskId);
-		log.debug("Removed async task: {}", taskId);
+	public Mono<String> awaitResultAsync(final String taskId) {
+		final TimedEntry timed = store.get(taskId);
+		if (timed == null) {
+			return Mono.error(new IllegalArgumentException("Unknown taskId: " + taskId));
+		}
+		return Mono.fromFuture(timed.taskEntry().resultFuture());
 	}
 
 	/**
-	 * Evicts all entries whose age exceeds the configured TTL. Called periodically by the
-	 * internal scheduler, and also exposed for testing.
+	 * Removes the entry for the given task ID from the registry.
+	 * @param taskId the task identifier to remove; must not be {@code null}
+	 * @throws NullPointerException if {@code taskId} is {@code null}
+	 */
+	public void remove(final String taskId) {
+		Objects.requireNonNull(taskId, "taskId must not be null");
+		if (store.remove(taskId) != null) {
+			log.debug("Removed async task: {}", taskId);
+		}
+	}
+
+	/**
+	 * Shuts down the internal eviction scheduler. Should be called when this registry is
+	 * no longer needed.
+	 */
+	@Override
+	public void close() {
+		scheduler.shutdownNow();
+	}
+
+	/**
+	 * Evicts all entries whose age exceeds the configured TTL. For each expired entry
+	 * whose result future is not yet complete, the future is completed exceptionally with
+	 * a {@link CancellationException}.
+	 *
+	 * <p>
+	 * Called periodically by the internal scheduler, and also exposed (package-private)
+	 * for testing.
 	 */
 	void evictExpired() {
 		final Instant cutoff = Instant.now().minus(ttl);
 		store.entrySet().removeIf(entry -> {
 			final boolean expired = entry.getValue().registeredAt().isBefore(cutoff);
 			if (expired) {
-				log.debug("Evicting expired async task: {}", entry.getKey());
+				final String taskId = entry.getKey();
+				log.debug("Evicting expired async task: {}", taskId);
+				final CompletableFuture<String> future = entry.getValue().taskEntry().resultFuture();
+				if (!future.isDone()) {
+					future.completeExceptionally(new CancellationException("Task TTL expired: " + taskId));
+				}
 			}
 			return expired;
 		});
