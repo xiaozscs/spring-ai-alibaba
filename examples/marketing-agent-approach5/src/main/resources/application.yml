@@ -1,0 +1,14 @@
+spring:
+  application:
+    name: marketing-agent-approach5
+  ai:
+    dashscope:
+      api-key: ${AI_DASHSCOPE_API_KEY:}
+
+marketing:
+  agent:
+    agent-urls:
+      campaign: ${CAMPAIGN_AGENT_URL:http://localhost:8081}
+      audience: ${AUDIENCE_AGENT_URL:http://localhost:8082}
+      creative: ${CREATIVE_AGENT_URL:http://localhost:8083}
+      inventory: ${INVENTORY_AGENT_URL:http://localhost:8084}
