@@ -15,28 +15,39 @@
  */
 package com.alibaba.cloud.ai.examples.marketing.approach5;
 
-import java.util.Map;
-
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
- * REST controller exposing the marketing agent endpoint.
+ * WebFlux REST controller exposing the marketing agent endpoint.
  *
  * <p>
  * {@code POST /marketing} accepts a JSON body {@code {"prompt": "..."}} and returns the
- * agent's synthesized marketing strategy as plain text.
+ * agent's synthesized marketing strategy as a JSON string.
+ *
+ * <p>
+ * The application uses a pure WebFlux stack (no spring-boot-starter-web) so that the
+ * {@link com.alibaba.cloud.ai.graph.agent.tools.task.TaskStreamController} SSE
+ * {@code RouterFunction} works without a mixed-stack conflict.
  */
 @RestController
 public class MarketingAgentController {
 
 	private static final Logger log = LoggerFactory.getLogger(MarketingAgentController.class);
+
+	/**
+	 * Immutable request body record.
+	 */
+	public record MarketingRequest(String prompt) {
+	}
 
 	private final ReactAgent marketingAgent;
 
@@ -47,24 +58,23 @@ public class MarketingAgentController {
 	/**
 	 * Invokes the marketing orchestrator agent with the given prompt and returns the
 	 * result.
-	 * @param body JSON object with a {@code prompt} field
-	 * @return the agent's response text
+	 *
+	 * @param request JSON body containing the {@code prompt} field
+	 * @return {@link Mono} emitting the agent's response text
 	 */
-	@PostMapping("/marketing")
-	public ResponseEntity<String> runMarketingAgent(@RequestBody final Map<String, String> body) {
-		final String prompt = body.get("prompt");
-		if (prompt == null || prompt.isBlank()) {
-			return ResponseEntity.badRequest().body("Missing 'prompt' field in request body");
+	@PostMapping(value = "/marketing", produces = MediaType.APPLICATION_JSON_VALUE)
+	public Mono<String> handleMarketingRequest(@RequestBody final MarketingRequest request) {
+		if (request.prompt() == null || request.prompt().isBlank()) {
+			return Mono.error(new IllegalArgumentException("Missing or blank 'prompt' field in request body"));
 		}
-		log.info("Received marketing request: {}", prompt);
-		try {
-			final AssistantMessage response = marketingAgent.call(prompt);
-			return ResponseEntity.ok(response.getText());
-		}
-		catch (final Exception ex) {
-			log.error("Error running marketing agent", ex);
-			return ResponseEntity.internalServerError().body("Error: " + ex.getMessage());
-		}
+		log.info("Received marketing request: {}", request.prompt());
+
+		// marketingAgent.call() is a blocking graph execution; offload it to
+		// boundedElastic() so it does not block the WebFlux event-loop threads.
+		return Mono.fromCallable(() -> {
+			final AssistantMessage response = marketingAgent.call(request.prompt());
+			return response != null ? response.getText() : "No response";
+		}).subscribeOn(Schedulers.boundedElastic());
 	}
 
 }

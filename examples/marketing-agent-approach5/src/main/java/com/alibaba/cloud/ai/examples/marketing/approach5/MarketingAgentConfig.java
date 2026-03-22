@@ -60,11 +60,15 @@ public class MarketingAgentConfig {
 			Always start tasks before getting results.
 			""";
 
-	private static final Map<String, String> DOMAIN_DESCRIPTIONS = Map.of(
-			"campaign", "Optimizes campaign budget allocation and performance tracking",
-			"audience", "Analyzes audience segmentation and targeting",
-			"creative", "Evaluates and generates ad creative recommendations",
-			"inventory", "Manages ad inventory and placement optimization");
+	private static final Map<String, String> DOMAIN_DESCRIPTIONS;
+
+	static {
+		DOMAIN_DESCRIPTIONS = new LinkedHashMap<>();
+		DOMAIN_DESCRIPTIONS.put("campaign", "campaign optimization");
+		DOMAIN_DESCRIPTIONS.put("audience", "audience segmentation");
+		DOMAIN_DESCRIPTIONS.put("creative", "ad creative");
+		DOMAIN_DESCRIPTIONS.put("inventory", "inventory management");
+	}
 
 	@Bean
 	public AsyncTaskRegistry asyncTaskRegistry() {
