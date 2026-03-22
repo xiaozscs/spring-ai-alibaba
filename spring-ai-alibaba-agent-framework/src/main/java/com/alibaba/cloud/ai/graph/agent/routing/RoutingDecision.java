@@ -39,6 +39,6 @@ public record RoutingDecision(String selected, String reasoning) {
 
 	/** Returns true if this is the terminal "done" routing decision. */
 	public boolean isDone() {
-		return "__done__".equals(selected);
+		return DONE.selected().equals(this.selected());
 	}
 }

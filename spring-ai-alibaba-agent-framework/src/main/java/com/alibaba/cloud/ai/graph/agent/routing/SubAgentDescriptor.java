@@ -19,6 +19,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.function.FunctionToolCallback;
+import org.springframework.util.Assert;
 
 import java.util.function.Function;
 
@@ -31,6 +32,11 @@ import java.util.function.Function;
  * @since 1.1.0
  */
 public record SubAgentDescriptor(String name, String description) {
+
+	public SubAgentDescriptor {
+		Assert.hasText(name, "SubAgentDescriptor name must not be blank");
+		Assert.hasText(description, "SubAgentDescriptor description must not be blank");
+	}
 
 	public static SubAgentDescriptor of(String name, String description) {
 		return new SubAgentDescriptor(name, description);

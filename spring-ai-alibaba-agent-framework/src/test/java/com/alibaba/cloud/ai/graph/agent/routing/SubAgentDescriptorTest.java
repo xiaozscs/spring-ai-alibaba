@@ -21,6 +21,7 @@ import org.springframework.ai.tool.ToolCallback;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -71,6 +72,20 @@ class SubAgentDescriptorTest {
 
 		assertEquals("campaign", descriptor.name());
 		assertEquals("Campaign management", descriptor.description());
+	}
+
+	@Test
+	@DisplayName("shouldRejectNullName")
+	void shouldRejectNullName() {
+		assertThrows(IllegalArgumentException.class,
+				() -> new SubAgentDescriptor(null, "Some description"));
+	}
+
+	@Test
+	@DisplayName("shouldRejectBlankDescription")
+	void shouldRejectBlankDescription() {
+		assertThrows(IllegalArgumentException.class,
+				() -> new SubAgentDescriptor("campaign", "   "));
 	}
 
 }

@@ -76,6 +76,19 @@ class RoutingGraphBuilderTest {
 	}
 
 	@Test
+	@DisplayName("shouldRejectMismatchedDescriptorAndAgentName")
+	void shouldRejectMismatchedDescriptorAndAgentName() {
+		// descriptor says "campaign" but agent returns "audience" - only name() is called before the assertion throws
+		A2aRemoteAgent mismatchedAgent = mock(A2aRemoteAgent.class);
+		when(mismatchedAgent.name()).thenReturn("audience");
+
+		assertThrows(IllegalArgumentException.class, () ->
+				RoutingGraphBuilder.builder()
+						.chatClientBuilder(mockChatClientBuilder)
+						.subAgent(SubAgentDescriptor.of("campaign", "Campaign tasks"), mismatchedAgent));
+	}
+
+	@Test
 	@DisplayName("shouldBuildWithSingleAgent")
 	void shouldBuildWithSingleAgent() throws Exception {
 		// Stub ChatClient builder chain for RouterLlmNode construction

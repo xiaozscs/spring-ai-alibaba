@@ -158,6 +158,9 @@ public class RoutingGraphBuilder {
 		 * <strong>must match</strong> the agent's {@code name()} property.
 		 */
 		public Builder subAgent(SubAgentDescriptor descriptor, A2aRemoteAgent agent) {
+			Assert.isTrue(descriptor.name().equals(agent.name()),
+					"SubAgentDescriptor name '" + descriptor.name()
+							+ "' must match A2aRemoteAgent name '" + agent.name() + "'");
 			descriptors.add(descriptor);
 			subAgents.put(descriptor.name(), agent);
 			routerNodeBuilder.descriptors(List.copyOf(descriptors));
