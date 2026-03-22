@@ -19,10 +19,10 @@ import java.util.Objects;
 import java.util.Optional;
 
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
-import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.server.RequestPredicates;
 import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.RouterFunctions;
@@ -30,7 +30,7 @@ import org.springframework.web.reactive.function.server.ServerResponse;
 import reactor.core.publisher.Flux;
 
 /**
- * Spring component that exposes an SSE endpoint for streaming A2A task progress.
+ * Spring configuration that exposes an SSE endpoint for streaming A2A task progress.
  *
  * <p>
  * Clients (browsers, dashboards) subscribe to
@@ -42,7 +42,7 @@ import reactor.core.publisher.Flux;
  *
  * @author Spring AI Alibaba
  */
-@Component
+@Configuration
 public class TaskStreamController {
 
 	private final AsyncTaskRegistry registry;
@@ -67,8 +67,8 @@ public class TaskStreamController {
 	 * <li>If the task ID is not found in the registry → {@code 404 Not Found}.</li>
 	 * <li>If the task is found → streams each chunk from
 	 * {@link AsyncTaskRegistry.TaskEntry#chunkFlux()} as an SSE {@code data:} event.</li>
-	 * <li>If the flux errors → emits a final SSE event with
-	 * {@code data: ERROR: <message>} and completes the stream.</li>
+	 * <li>If the flux errors → emits a final SSE event with event type {@code error} and
+	 * {@code data: ERROR: <message>}, then completes the stream.</li>
 	 * </ul>
 	 *
 	 * @return the router function for the SSE endpoint
@@ -86,8 +86,10 @@ public class TaskStreamController {
 			final Flux<ServerSentEvent<String>> sseFlux = entry.get()
 				.chunkFlux()
 				.map(chunk -> ServerSentEvent.<String>builder().data(chunk).build())
-				.onErrorResume(e -> Flux
-					.just(ServerSentEvent.<String>builder().data("ERROR: " + e.getMessage()).build()));
+				.onErrorResume(e -> {
+					final String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+					return Flux.just(ServerSentEvent.<String>builder().event("error").data("ERROR: " + msg).build());
+				});
 
 			return ServerResponse.ok()
 				.contentType(MediaType.TEXT_EVENT_STREAM)

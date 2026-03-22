@@ -76,8 +76,7 @@ class TaskStreamControllerTest {
 		CompletableFuture<String> future = new CompletableFuture<>();
 		registry.register("task-sse-ok", chunks, future);
 
-		// Collect the raw SSE body and verify data lines
-		String body = client.get()
+		List<String> events = client.get()
 			.uri("/a2a/tasks/task-sse-ok/stream")
 			.accept(MediaType.TEXT_EVENT_STREAM)
 			.exchange()
@@ -88,12 +87,9 @@ class TaskStreamControllerTest {
 			.returnResult(String.class)
 			.getResponseBody()
 			.collectList()
-			.block(Duration.ofSeconds(5))
-			.toString();
+			.block(Duration.ofSeconds(5));
 
-		assertThat(body).contains("chunk1");
-		assertThat(body).contains("chunk2");
-		assertThat(body).contains("chunk3");
+		assertThat(events).containsExactly("chunk1", "chunk2", "chunk3");
 	}
 
 	// -----------------------------------------------------------------------
