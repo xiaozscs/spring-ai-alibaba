@@ -16,6 +16,7 @@
 package com.alibaba.cloud.ai.graph.agent.tools.task;
 
 import com.alibaba.cloud.ai.graph.CompiledGraph;
+import com.alibaba.cloud.ai.graph.GraphResponse;
 import com.alibaba.cloud.ai.graph.NodeOutput;
 import com.alibaba.cloud.ai.graph.RunnableConfig;
 import com.alibaba.cloud.ai.graph.agent.a2a.A2aRemoteAgent;
@@ -38,7 +39,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
 import java.util.function.BiFunction;
+import java.util.stream.Collectors;
 
 /**
  * An LLM-callable {@link ToolCallback} that starts a remote A2A agent asynchronously,
@@ -56,7 +60,8 @@ import java.util.function.BiFunction;
  *
  * <p>
  * <strong>Note:</strong> This class is a normal synchronous tool that returns quickly. It
- * starts work asynchronously internally via {@link CompletableFuture#runAsync}.
+ * starts work asynchronously internally via a reactive {@code subscribe()} pipeline. No
+ * thread is blocked for the duration of the remote call.
  *
  * @author Spring AI Alibaba
  */
@@ -72,8 +77,10 @@ public class AsyncA2aTaskTool implements BiFunction<AsyncA2aTaskTool.Request, To
 
 	private final AsyncTaskRegistry registry;
 
+	private final Executor executor;
+
 	/**
-	 * Creates a new {@code AsyncA2aTaskTool}.
+	 * Creates a new {@code AsyncA2aTaskTool} using the common ForkJoinPool.
 	 * @param name tool name exposed to the LLM (e.g. {@code "start_research_task"})
 	 * @param description tool description exposed to the LLM
 	 * @param remoteAgent the A2A remote agent to invoke
@@ -82,10 +89,25 @@ public class AsyncA2aTaskTool implements BiFunction<AsyncA2aTaskTool.Request, To
 	 */
 	public AsyncA2aTaskTool(final String name, final String description, final A2aRemoteAgent remoteAgent,
 			final AsyncTaskRegistry registry) {
+		this(name, description, remoteAgent, registry, ForkJoinPool.commonPool());
+	}
+
+	/**
+	 * Creates a new {@code AsyncA2aTaskTool} with a custom executor.
+	 * @param name tool name exposed to the LLM
+	 * @param description tool description exposed to the LLM
+	 * @param remoteAgent the A2A remote agent to invoke
+	 * @param registry registry where task entries are stored
+	 * @param executor executor used to launch the async subscription
+	 * @throws NullPointerException if any argument is {@code null}
+	 */
+	public AsyncA2aTaskTool(final String name, final String description, final A2aRemoteAgent remoteAgent,
+			final AsyncTaskRegistry registry, final Executor executor) {
 		this.name = Objects.requireNonNull(name, "name must not be null");
 		this.description = Objects.requireNonNull(description, "description must not be null");
 		this.remoteAgent = Objects.requireNonNull(remoteAgent, "remoteAgent must not be null");
 		this.registry = Objects.requireNonNull(registry, "registry must not be null");
+		this.executor = Objects.requireNonNull(executor, "executor must not be null");
 	}
 
 	@Override
@@ -103,53 +125,34 @@ public class AsyncA2aTaskTool implements BiFunction<AsyncA2aTaskTool.Request, To
 		// Register before starting async work so late subscribers get buffered chunks
 		registry.register(taskId, sink.asFlux(), resultFuture);
 
-		// Start the A2A agent in the background
+		// Launch the reactive pipeline on the provided executor. subscribe() returns
+		// immediately — no thread is blocked for the duration of the remote call.
 		CompletableFuture.runAsync(() -> {
 			try {
 				final CompiledGraph graph = remoteAgent.getAndCompileGraph();
 
-				final var graphFlux = graph.graphResponseStream(
-						Map.of("messages", List.of(new UserMessage(request.prompt()))),
-						RunnableConfig.builder().build());
-
-				final StringBuilder aggregator = new StringBuilder();
-
-				graphFlux.doOnNext(response -> {
-					if (response.isDone()) {
-						return;
-					}
-					try {
-						final NodeOutput output = response.getOutput().get();
-						if (output instanceof StreamingOutput<?> streaming) {
-							final String chunk = extractChunk(streaming);
-							if (chunk != null && !chunk.isEmpty()) {
-								aggregator.append(chunk);
-								sink.tryEmitNext(chunk);
-							}
-						}
-					}
-					catch (Exception innerEx) {
-						log.debug("Error extracting chunk from graph response", innerEx);
-					}
-				})
-					.doOnError(error -> {
+				graph.graphResponseStream(Map.of("messages", List.of(new UserMessage(request.prompt()))),
+						RunnableConfig.builder().build())
+					.filter(r -> !r.isDone())
+					.mapNotNull(AsyncA2aTaskTool::extractChunkFromResponse)
+					.filter(chunk -> !chunk.isEmpty())
+					.doOnNext(sink::tryEmitNext) // side-effect: stream each chunk to SSE
+					.collect(Collectors.joining()) // accumulate for final result
+					.subscribe(result -> {
+						sink.tryEmitComplete();
+						resultFuture.complete(result);
+					}, error -> {
 						log.warn("A2A graph streaming error for task {}: {}", taskId, error.getMessage());
 						sink.tryEmitError(error);
 						resultFuture.completeExceptionally(error);
-					})
-					.doOnComplete(() -> {
-						sink.tryEmitComplete();
-						resultFuture.complete(aggregator.toString());
-					})
-					.blockLast();
-
+					});
 			}
 			catch (Exception e) {
 				log.warn("A2A agent execution failed for task {}: {}", taskId, e.getMessage());
 				sink.tryEmitError(e);
 				resultFuture.completeExceptionally(e);
 			}
-		});
+		}, executor);
 
 		return buildResponse(taskId);
 	}
@@ -169,6 +172,22 @@ public class AsyncA2aTaskTool implements BiFunction<AsyncA2aTaskTool.Request, To
 	private static String buildResponse(final String taskId) {
 		return "{\"task_id\":\"" + taskId + "\",\"status\":\"running\","
 				+ "\"message\":\"Task started. Use the corresponding get result tool to retrieve the result.\"}";
+	}
+
+	/**
+	 * Extracts a text chunk from a non-done {@link GraphResponse}. Returns {@code null}
+	 * (and thus is filtered by {@code mapNotNull}) when: the future is absent, the output
+	 * is not a {@link StreamingOutput}, or the message carries no text.
+	 */
+	private static String extractChunkFromResponse(final GraphResponse<NodeOutput> response) {
+		final NodeOutput output = response.getOutput() != null ? response.getOutput().getNow(null) : null;
+		if (output == null) {
+			return null;
+		}
+		if (!(output instanceof StreamingOutput<?> streaming)) {
+			return null;
+		}
+		return extractChunk(streaming);
 	}
 
 	private static String extractChunk(final StreamingOutput<?> streaming) {
