@@ -31,8 +31,10 @@ import com.alibaba.cloud.ai.graph.agent.tool.AsyncToolCallbackAdapter;
 import com.alibaba.cloud.ai.graph.agent.tool.CancellableAsyncToolCallback;
 import com.alibaba.cloud.ai.graph.agent.tool.DefaultCancellationToken;
 import com.alibaba.cloud.ai.graph.agent.tool.StateAwareToolCallback;
+import com.alibaba.cloud.ai.graph.agent.tool.StreamingToolCallback;
 import com.alibaba.cloud.ai.graph.agent.tool.ToolCancelledException;
 import com.alibaba.cloud.ai.graph.agent.tool.ToolStateCollector;
+import com.alibaba.cloud.ai.graph.agent.tool.ToolStreamingChunkEvent;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,6 +49,7 @@ import org.springframework.ai.tool.execution.ToolExecutionExceptionProcessor;
 import org.springframework.ai.tool.function.FunctionToolCallback;
 import org.springframework.ai.tool.method.MethodToolCallback;
 import org.springframework.ai.tool.resolution.ToolCallbackResolver;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -111,6 +114,8 @@ public class AgentToolNode implements NodeActionWithConfig {
 
 	private final boolean wrapSyncToolsAsAsync;
 
+	private final ApplicationEventPublisher eventPublisher;
+
 	private List<ToolCallback> toolCallbacks;
 
 	private Map<String, Object> toolContext;
@@ -132,6 +137,7 @@ public class AgentToolNode implements NodeActionWithConfig {
 		this.maxParallelTools = builder.maxParallelTools;
 		this.toolExecutionTimeout = builder.toolExecutionTimeout;
 		this.wrapSyncToolsAsAsync = builder.wrapSyncToolsAsAsync;
+		this.eventPublisher = builder.eventPublisher;
 	}
 
 	public void setToolCallbacks(List<ToolCallback> toolCallbacks) {
@@ -630,7 +636,13 @@ public class AgentToolNode implements NodeActionWithConfig {
 			Map<String, Object> toolContextMap, RunnableConfig config, Map<String, Object> extraStateFromToolCall,
 			boolean inParallelExecution, Map<Integer, DefaultCancellationToken> cancellationTokens, int toolIndex) {
 
-		if (toolCallback instanceof AsyncToolCallback async) {
+		// Check for StreamingToolCallback BEFORE AsyncToolCallback because
+		// StreamingToolCallback extends AsyncToolCallback — without this early check,
+		// streaming tools would be handled as regular async tools.
+		if (toolCallback instanceof StreamingToolCallback streaming) {
+			return executeStreamingTool(streaming, request, toolContextMap, config, extraStateFromToolCall);
+		}
+		else if (toolCallback instanceof AsyncToolCallback async) {
 			return executeAsyncTool(async, request, toolContextMap, config, extraStateFromToolCall, cancellationTokens,
 					toolIndex);
 		}
@@ -767,6 +779,85 @@ public class AgentToolNode implements NodeActionWithConfig {
 	}
 
 	/**
+	 * Execute a streaming tool by subscribing to its {@link StreamingToolCallback#callStreaming}
+	 * flux, accumulating chunks, and publishing {@link ToolStreamingChunkEvent} for each chunk
+	 * if an {@link ApplicationEventPublisher} is configured.
+	 *
+	 * <p>
+	 * This method does NOT go through {@code callAsync()} — it subscribes to
+	 * {@code callStreaming()} directly so that per-chunk events can be published for
+	 * real-time UX display. The accumulated text is returned as the final result for
+	 * the LLM.
+	 * </p>
+	 * @param callback the streaming tool callback to execute
+	 * @param request the tool call request
+	 * @param toolContextMap the tool context
+	 * @param config the runtime configuration
+	 * @param extraStateFromToolCall map to collect state updates from tool execution
+	 * @return the tool call response with the accumulated streaming result
+	 */
+	private ToolCallResponse executeStreamingTool(StreamingToolCallback callback, ToolCallRequest request,
+			Map<String, Object> toolContextMap, RunnableConfig config, Map<String, Object> extraStateFromToolCall) {
+
+		ToolContext context = new ToolContext(toolContextMap);
+
+		try {
+			// Subscribe to the streaming flux, accumulate text, and publish events for each chunk
+			StringBuilder accumulated = new StringBuilder();
+			java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+			java.util.concurrent.atomic.AtomicReference<Throwable> errorRef = new java.util.concurrent.atomic.AtomicReference<>();
+
+			callback.callStreaming(request.getArguments(), context)
+				.subscribe(
+					chunk -> {
+						accumulated.append(chunk);
+						if (eventPublisher != null) {
+							eventPublisher.publishEvent(new ToolStreamingChunkEvent(
+								this, request.getToolCallId(), chunk, agentName));
+						}
+					},
+					error -> {
+						errorRef.set(error);
+						latch.countDown();
+					},
+					latch::countDown
+				);
+
+			// Block until streaming completes (with timeout)
+			boolean completed = latch.await(callback.getTimeout().toMillis(), TimeUnit.MILLISECONDS);
+			if (!completed) {
+				return ToolCallResponse.error(request.getToolCallId(), request.getToolName(),
+						"Streaming tool execution timed out");
+			}
+
+			Throwable error = errorRef.get();
+			if (error != null) {
+				if (error instanceof ToolExecutionException toolExecutionException) {
+					String result = toolExecutionExceptionProcessor.process(toolExecutionException);
+					return ToolCallResponse.of(request.getToolCallId(), request.getToolName(), result);
+				}
+				return ToolCallResponse.error(request.getToolCallId(), request.getToolName(),
+						extractErrorMessage(error));
+			}
+
+			String result = accumulated.toString();
+			if (enableActingLog) {
+				logger.info("[ThreadId {}] Agent {} acting, streaming tool {} finished",
+						config.threadId().orElse(THREAD_ID_DEFAULT), agentName, request.getToolName());
+			}
+			return ToolCallResponse.of(request.getToolCallId(), request.getToolName(), result);
+		}
+		catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			return ToolCallResponse.error(request.getToolCallId(), request.getToolName(),
+					"Streaming tool execution was interrupted");
+		}
+		catch (Exception e) {
+			return ToolCallResponse.error(request.getToolCallId(), request.getToolName(), extractErrorMessage(e));
+		}
+	}
+
+	/**
 	 * Execute a sync tool with exception handling.
 	 */
 	private ToolCallResponse executeSyncTool(ToolCallback callback, ToolCallRequest request,
@@ -887,6 +978,8 @@ public class AgentToolNode implements NodeActionWithConfig {
 
 		private ToolExecutionExceptionProcessor toolExecutionExceptionProcessor;
 
+		private ApplicationEventPublisher eventPublisher;
+
 		private Builder() {
 		}
 
@@ -957,6 +1050,22 @@ public class AgentToolNode implements NodeActionWithConfig {
 		 */
 		public Builder wrapSyncToolsAsAsync(boolean wrap) {
 			this.wrapSyncToolsAsAsync = wrap;
+			return this;
+		}
+
+		/**
+		 * Set the {@link ApplicationEventPublisher} for publishing streaming tool events.
+		 *
+		 * <p>
+		 * When set, {@link ToolStreamingChunkEvent} events are published for each chunk
+		 * emitted by a {@link StreamingToolCallback}. If null (the default), streaming
+		 * tools still work but no events are published.
+		 * </p>
+		 * @param eventPublisher the event publisher, or null to disable event publishing
+		 * @return this builder
+		 */
+		public Builder eventPublisher(ApplicationEventPublisher eventPublisher) {
+			this.eventPublisher = eventPublisher;
 			return this;
 		}
 
