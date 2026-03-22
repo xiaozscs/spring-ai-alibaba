@@ -1,0 +1,30 @@
+spring:
+  application:
+    name: marketing-agent-approach2
+  ai:
+    dashscope:
+      api-key: ${AI_DASHSCOPE_API_KEY:}
+
+server:
+  port: 8080
+
+# Marketing sub-domain agent endpoints.
+# Override these to point to your actual A2A services.
+marketing:
+  agent:
+    router-system-prompt: >
+      You are a marketing operations router. Based on the user's request,
+      select the most appropriate marketing sub-domain agent:
+      - campaign: campaign planning, management, execution, and reporting
+      - audience: audience segmentation, targeting, personas, and analysis
+      - creative: creative assets, copywriting, design briefs, and brand guidelines
+      - inventory: ad inventory, placement, budget allocation, and media buying
+      Route ONLY to one agent. If the task is complete, do not route further.
+    campaign:
+      url: ${MARKETING_CAMPAIGN_URL:http://localhost:8081}
+    audience:
+      url: ${MARKETING_AUDIENCE_URL:http://localhost:8082}
+    creative:
+      url: ${MARKETING_CREATIVE_URL:http://localhost:8083}
+    inventory:
+      url: ${MARKETING_INVENTORY_URL:http://localhost:8084}
